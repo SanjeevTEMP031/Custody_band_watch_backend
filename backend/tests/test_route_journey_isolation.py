@@ -304,6 +304,22 @@ class RouteJourneyIsolationTests(unittest.TestCase):
 
         self.assertFalse([m for m in self.ws if m.get("type") == "ROUTE_DEVIATION_ALERT"])
 
+    def test_points_right_after_completion_stay_in_route_journey(self):
+        # Operator completes the approved journey while the device is still moving: the trailing
+        # fixes must stay part of that trip, not become a second "journey" in history.
+        jid = self._route_journey(status="COMPLETED", start_offset=-900, end_time=iso(-130))
+        route_monitor.reset_journey_state(jid)
+        self._insert_synced_telemetry([
+            (OFF_ROUTE[0], iso(-120)), (OFF_ROUTE[1], iso(-60)), (OFF_ROUTE[2], iso(-10)),
+        ])
+
+        journey_service.process_unassigned_telemetry(self.dev)
+
+        self.assertEqual(self._auto_journeys(), [])
+        self.assertEqual(self._telemetry_journey_ids(), {jid})
+        # Tagged only: a completed journey must not raise a deviation from its tail.
+        self.assertFalse([m for m in self.ws if m.get("type") == "ROUTE_DEVIATION_ALERT"])
+
     def test_points_outside_route_journeys_still_create_auto_journey(self):
         self._route_journey(status="COMPLETED", start_offset=-900, end_time=iso(-800))
         self._insert_synced_telemetry([((17.4400, 78.3600), iso(-200)), ((17.4410, 78.3610), iso(-190))])

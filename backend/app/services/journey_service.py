@@ -24,6 +24,10 @@ from .firestore_service import (
 )
 from .gps_service import gps_service
 
+# GPS fixes arriving this soon after an approved-route journey is completed are its tail,
+# not a new automatic journey (prevents one trip showing as two in journey history).
+ROUTE_JOURNEY_TAIL_GRACE_SECONDS = 300
+
 
 def format_duration(seconds: float) -> str:
     """Format seconds as HH:MM:SS."""
@@ -629,12 +633,43 @@ class JourneyService:
         rows that are not covered by any route journey.
         """
         from ..journeys.route_monitor import route_monitor
+        from ..journeys.models import get_recently_closed_route_journey
 
         remaining: List[sqlite3.Row] = []
         assigned: Dict[str, List[int]] = {}
+        # device_id -> (journey_id, last tail point time). Rows arrive ordered by device, then time.
+        tails: Dict[str, Any] = {}
+        # Short, explicit tail window (never longer than the trip-inactivity gap): fixes within
+        # 5 minutes of completion are the same trip; anything later is a genuinely new trip.
+        grace = float(min(ROUTE_JOURNEY_TAIL_GRACE_SECONDS, self.inactivity_timeout_seconds))
         for row in rows:
             journey = self._route_journey_for_point(row["device_id"], row["timestamp"])
             if journey is None:
+                # Tail of a just-completed approved journey (device kept moving / reporting after
+                # "Complete"): keep it in that journey instead of creating a separate automatic one.
+                # Tagged only — not replayed through the route monitor, so no post-completion alerts.
+                point_dt = parse_iso_timestamp(row["timestamp"])
+                if point_dt is not None and point_dt.tzinfo is None:
+                    point_dt = point_dt.replace(tzinfo=timezone.utc)
+                dev_id = str(row["device_id"])
+                tail_journey_id = None
+                previous = tails.get(dev_id)
+                if previous and point_dt is not None and 0 <= (point_dt - previous[1]).total_seconds() <= grace:
+                    tail_journey_id = previous[0]
+                elif point_dt is not None:
+                    try:
+                        closed = get_recently_closed_route_journey(dev_id, row["timestamp"], grace)
+                    except Exception as exc:
+                        closed = None
+                        app_logger.warning(
+                            "[JOURNEY] Closed route journey lookup failed device=%s exception=%s", dev_id, exc
+                        )
+                    if closed:
+                        tail_journey_id = closed["journey_id"]
+                if tail_journey_id and point_dt is not None:
+                    tails[dev_id] = (tail_journey_id, point_dt)
+                    assigned.setdefault(tail_journey_id, []).append(row["id"])
+                    continue
                 remaining.append(row)
                 continue
             journey_id = journey["journey_id"]

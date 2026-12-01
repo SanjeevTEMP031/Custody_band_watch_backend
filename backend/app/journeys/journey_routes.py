@@ -48,6 +48,7 @@ from .models import (
 from .route_monitor import (
     route_monitor,
     calculate_perpendicular_distance_to_route,
+    match_route_progress,
 )
 from .schemas import (
     RouteAlternativesRequest,
@@ -522,6 +523,7 @@ def complete_specific_journey(journey_id: str):
         "actual_arrival": journey.get("actual_arrival") or now_iso,
         "end_time": journey.get("end_time") or now_iso
     }) or journey
+    route_monitor.on_journey_completed(updated)
     route_monitor.reset_journey_state(clean_jid)
     _broadcast_journey_lifecycle(updated, "JOURNEY_COMPLETED", now_iso)
     return {
@@ -610,8 +612,17 @@ def get_journey_live_position(journey_id: str):
     if lat is not None and lon is not None and selected_route and selected_route.get("geometry"):
         coords = selected_route["geometry"].get("coordinates", [])
         if coords:
-            dist_meters = calculate_perpendicular_distance_to_route(float(lat), float(lon), coords)
             corridor = float(journey.get("route_corridor_meters") or 75.0)
+            # Same progress-aware rule as the route monitor (read-only use of its state).
+            monitor_state = route_monitor._states.get(clean_jid) or {}
+            try:
+                dist_meters, _ = match_route_progress(
+                    float(lat), float(lon), coords,
+                    monitor_state.get("route_progress_m"), 0.0, corridor,
+                    allow_global_rejoin=bool(monitor_state.get("deviation_active")),
+                )
+            except Exception:
+                dist_meters = calculate_perpendicular_distance_to_route(float(lat), float(lon), coords)
             on_route = (dist_meters <= corridor)
 
     return {
@@ -726,12 +737,20 @@ def get_journey_alerts(journey_id: str):
         app_logger.warning(f"[JOURNEY ALERTS] Error retrieving alerts for device {dev_id}: {exc}")
         all_alerts = []
 
-    # Filter alerts occurring during journey timeframe
+    # Alerts tagged with this journey (asset status events, route deviation) always belong to it,
+    # even before departure (asset at origin) or after arrival (asset left destination).
+    # Untagged alerts are matched by the journey's timeframe; alerts tagged with another
+    # journey are excluded.
     start_time = journey.get("start_time") or journey.get("created_at")
     end_time = journey.get("end_time")
 
     results = []
     for a in all_alerts:
+        tagged = str(a.get("journey_id") or "").strip()
+        if tagged:
+            if tagged == clean_jid:
+                results.append(a)
+            continue
         ts = a.get("timestamp") or a.get("created_at") or a.get("event_time")
         if start_time and ts:
             if ts >= start_time:

@@ -13,13 +13,14 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 from shapely.geometry import LineString, Point
+from shapely.ops import substring
 
 from ..config import settings
 from ..utils.logger import app_logger, gps_logger
 from ..utils.datetime_utils import current_iso_timestamp, parse_to_utc_datetime
 from ..services.alert_service import alert_service, ws_manager
 from ..services.firestore_service import GPS_FIX_MAX_AGE_SECONDS
-from ..services.alert_config import ALERT_CONFIG
+from ..services.alert_config import ALERT_CONFIG, ALERT_TITLES
 from .models import (
     get_journey_by_id,
     get_active_journey_for_device,
@@ -36,6 +37,13 @@ DEFAULT_CORRIDOR_METERS = 75.0
 DEFAULT_CONFIRMATION_READINGS = 2
 DEFAULT_ORIGIN_RADIUS_METERS = 150.0
 DEFAULT_DESTINATION_RADIUS_METERS = 150.0
+
+# Asset status events (at origin -> left origin -> in transit -> reached / at destination -> left destination)
+ASSET_STOP_SECONDS = 120.0            # stationary this long while in transit -> "Asset Stopped for 120 Seconds"
+ASSET_STOP_RADIUS_METERS = 30.0       # movement within this radius counts as stationary (GPS jitter)
+ASSET_MOVING_MIN_METERS = 10.0        # displacement between fixes that counts as moving
+ASSET_MOVING_MIN_SPEED_KMH = 3.0
+POST_ARRIVAL_WATCH_SECONDS = 6 * 3600  # how long after arrival a departure from the destination is reported
 
 
 def parse_utc_dt(ts_str: Optional[str]) -> Optional[datetime]:
@@ -92,9 +100,110 @@ def calculate_perpendicular_distance_to_route(
     return round(float(dist_meters), 2)
 
 
+# Progress-aware route matching window (meters along the approved route).
+ROUTE_PROGRESS_LOOKBEHIND_METERS = 60.0
+ROUTE_PROGRESS_LOOKAHEAD_METERS = 250.0
+
+
+def _project_route(route_coordinates: List[List[float]]):
+    """Local metre projection of a GeoJSON [[lon, lat], ...] line (same frame as the distance helper)."""
+    center_lat = route_coordinates[0][1]
+    center_lon = route_coordinates[0][0]
+    meters_per_deg_lon = 111319.5 * math.cos(math.radians(center_lat))
+    meters_per_deg_lat = 111132.9
+    line = LineString([
+        ((pt[0] - center_lon) * meters_per_deg_lon, (pt[1] - center_lat) * meters_per_deg_lat)
+        for pt in route_coordinates
+    ])
+
+    def to_point(lat: float, lon: float) -> Point:
+        return Point((lon - center_lon) * meters_per_deg_lon, (lat - center_lat) * meters_per_deg_lat)
+
+    return line, to_point
+
+
+def match_route_progress(
+    lat: float,
+    lon: float,
+    route_coordinates: List[List[float]],
+    progress_m: Optional[float],
+    moved_m: float,
+    corridor_m: float,
+    allow_global_rejoin: bool,
+) -> Tuple[float, Optional[float]]:
+    """
+    Distance from the fix to the part of the approved route the device should be on next.
+
+    A plain "distance to the whole line" check treats a shortcut as on-route whenever it passes
+    within the corridor of ANY part of the route (e.g. skipping a loop whose legs run beside the
+    shortcut). Here the fix is matched only against a window around the device's progress along
+    the route: [progress - lookbehind, progress + lookahead], with lookahead growing with the
+    distance moved since the last fix. Returns (distance_m, matched_along_route_m or None).
+
+    - First fix (progress unknown): match near the route start if within the corridor, else globally.
+    - allow_global_rejoin: while a deviation is active, rejoining ANY later part of the route counts.
+    """
+    line, to_point = _project_route(route_coordinates)
+    point = to_point(lat, lon)
+    total = float(line.length)
+
+    def windowed(start: float, end: float) -> Tuple[float, float]:
+        start = max(0.0, min(start, total))
+        end = max(start, min(end, total))
+        if end - start < 1.0:
+            return float(line.distance(point)), float(line.project(point))
+        part = substring(line, start, end)
+        return float(part.distance(point)), start + float(part.project(point))
+
+    ahead = max(ROUTE_PROGRESS_LOOKAHEAD_METERS, 3.0 * max(0.0, moved_m)) + corridor_m
+    if progress_m is None:
+        dist, along = windowed(0.0, ahead)
+        if dist > corridor_m:
+            dist, along = float(line.distance(point)), float(line.project(point))
+        return round(dist, 2), along
+
+    dist, along = windowed(progress_m - ROUTE_PROGRESS_LOOKBEHIND_METERS - corridor_m, progress_m + ahead)
+    if dist > corridor_m and allow_global_rejoin:
+        global_dist = float(line.distance(point))
+        global_along = float(line.project(point))
+        if global_dist <= corridor_m and global_along >= progress_m:
+            return round(global_dist, 2), global_along
+    return round(dist, 2), along
+
+
 class RouteMonitor:
     def __init__(self):
         self._states: Dict[str, Dict[str, Any]] = {}
+        # device_id -> destination of a just-completed journey, watched for "Asset Left Destination"
+        self._destination_watch: Dict[str, Dict[str, Any]] = {}
+
+    def _progress_distance(
+        self,
+        state: Dict[str, Any],
+        latitude: float,
+        longitude: float,
+        route_coords: List[List[float]],
+        corridor: float,
+        prev_lat: Optional[float],
+        prev_lon: Optional[float],
+    ) -> float:
+        """Progress-aware distance from route; advances state['route_progress_m'] while on route."""
+        moved = 0.0
+        if prev_lat is not None and prev_lon is not None:
+            moved = calculate_haversine_distance_meters(float(prev_lat), float(prev_lon), latitude, longitude)
+        try:
+            distance, along = match_route_progress(
+                latitude, longitude, route_coords,
+                state.get("route_progress_m"), moved, corridor,
+                allow_global_rejoin=bool(state.get("deviation_active")),
+            )
+        except Exception as exc:  # geometry problems must never stop monitoring
+            gps_logger.warning(f"[ROUTE MONITOR] Progress matching failed, using plain distance: {exc}")
+            return calculate_perpendicular_distance_to_route(latitude, longitude, route_coords)
+        if distance <= corridor and along is not None:
+            state["route_progress_m"] = max(float(state.get("route_progress_m") or 0.0), along) \
+                if state.get("route_progress_m") is not None else along
+        return distance
 
     def _get_or_create_state(self, journey_id: str) -> Dict[str, Any]:
         """Retrieves or initializes runtime state for journey tracking."""
@@ -110,8 +219,238 @@ class RouteMonitor:
                 "delayed_start_alerted": False,
                 "overdue_alerted": False,
                 "arrival_candidates": 0,
+                "asset_at_origin": False,
+                "asset_left_origin": False,
+                "origin_outside_count": 0,
+                "asset_in_transit": False,
+                "asset_reached_destination": False,
+                "stop_anchor": None,
+                "stop_alerted": False,
             }
         return self._states[journey_id]
+
+    # =========================================================================
+    # Asset status events
+    # =========================================================================
+    @staticmethod
+    def _journey_endpoints(
+        journey: Dict[str, Any], route_coords: List[List[float]]
+    ) -> Tuple[Optional[Tuple[float, float]], Optional[Tuple[float, float]]]:
+        """(lat, lon) of origin and destination: explicit journey fields, else the route's ends."""
+        origin = destination = None
+        if journey.get("start_latitude") is not None and journey.get("start_longitude") is not None:
+            origin = (float(journey["start_latitude"]), float(journey["start_longitude"]))
+        elif route_coords:
+            origin = (float(route_coords[0][1]), float(route_coords[0][0]))
+        if journey.get("end_latitude") is not None and journey.get("end_longitude") is not None:
+            destination = (float(journey["end_latitude"]), float(journey["end_longitude"]))
+        elif route_coords:
+            destination = (float(route_coords[-1][1]), float(route_coords[-1][0]))
+        return origin, destination
+
+    @staticmethod
+    def _emit_asset_event(
+        journey_id: str,
+        device_id: str,
+        event_type: str,
+        message: str,
+        latitude: float,
+        longitude: float,
+        timestamp: str,
+        severity: str = "INFO",
+        alarm: bool = False,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """
+        Logs an asset status event on the journey and raises it as an alert (which also broadcasts
+        ALERT_NEW to the dashboard). Informational events are stored already resolved so they show
+        in alert history without staying open; alarm events (stopped) stay ACTIVE until cleared.
+        """
+        title = ALERT_TITLES.get(event_type, event_type.replace("_", " ").title())
+        try:
+            record_journey_event({
+                "journey_id": journey_id,
+                "device_id": device_id,
+                "event_type": event_type,
+                "latitude": latitude,
+                "longitude": longitude,
+                "event_time": timestamp,
+                "details": {"message": message, "title": title, **(details or {})},
+            })
+            alert_service.trigger_alert(
+                device_id=device_id,
+                alert_type=event_type,
+                title=title,
+                severity=severity,
+                message=message,
+                latitude=latitude,
+                longitude=longitude,
+                gps_valid=True,
+                gps_timestamp=timestamp,
+                event_time=timestamp,
+                source="ROUTE_MONITOR",
+                raw_event_code=event_type,
+                requires_alarm=alarm,
+                journey_id=journey_id,
+                dedupe=alarm,
+                initial_status="ACTIVE" if alarm else "RESOLVED",
+            )
+            app_logger.info(f"[ASSET STATUS] {title} device={device_id} journey={journey_id}")
+        except Exception as exc:  # status events must never stop route monitoring
+            app_logger.error(f"[ASSET STATUS] Failed to emit {event_type} for {device_id}: {exc}")
+
+    def _track_asset_status(
+        self,
+        state: Dict[str, Any],
+        journey: Dict[str, Any],
+        device_id: str,
+        latitude: float,
+        longitude: float,
+        timestamp: str,
+        pt_dt: datetime,
+        prev_lat: Optional[float],
+        prev_lon: Optional[float],
+        speed_kmh: float,
+        origin: Optional[Tuple[float, float]],
+    ) -> None:
+        """At origin / left origin / in transit / stopped-for-120s detection for an open journey."""
+        journey_id = journey["journey_id"]
+        origin_name = journey.get("origin_name") or "origin"
+
+        # --- Origin presence and departure (two consecutive fixes outside the origin radius) ---
+        if origin is None:
+            state["asset_left_origin"] = True
+        elif not state["asset_left_origin"]:
+            dist_origin = calculate_haversine_distance_meters(latitude, longitude, origin[0], origin[1])
+            if dist_origin <= DEFAULT_ORIGIN_RADIUS_METERS:
+                state["origin_outside_count"] = 0
+                if not state["asset_at_origin"]:
+                    state["asset_at_origin"] = True
+                    self._emit_asset_event(
+                        journey_id, device_id, "ASSET_AT_ORIGIN",
+                        f"Asset is at the origin ({origin_name}).",
+                        latitude, longitude, timestamp,
+                        details={"distance_from_origin_meters": round(dist_origin, 1)},
+                    )
+            else:
+                state["origin_outside_count"] += 1
+                if state["origin_outside_count"] >= DEFAULT_CONFIRMATION_READINGS:
+                    state["asset_left_origin"] = True
+                    # Only report a departure if the asset was actually seen at the origin.
+                    if state["asset_at_origin"]:
+                        self._emit_asset_event(
+                            journey_id, device_id, "ASSET_LEFT_ORIGIN",
+                            f"Asset left the origin ({origin_name}); now {dist_origin:.0f} m away.",
+                            latitude, longitude, timestamp,
+                            details={"distance_from_origin_meters": round(dist_origin, 1)},
+                        )
+
+        if not state["asset_left_origin"] or state["asset_reached_destination"]:
+            state["stop_anchor"] = None
+            return
+
+        # --- In transit: first movement after leaving the origin ---
+        moved = 0.0
+        if prev_lat is not None and prev_lon is not None:
+            moved = calculate_haversine_distance_meters(float(prev_lat), float(prev_lon), latitude, longitude)
+        moving = moved >= ASSET_MOVING_MIN_METERS or float(speed_kmh or 0.0) >= ASSET_MOVING_MIN_SPEED_KMH
+        if not state["asset_in_transit"] and moving:
+            state["asset_in_transit"] = True
+            self._emit_asset_event(
+                journey_id, device_id, "ASSET_IN_TRANSIT",
+                f"Asset is in transit to {journey.get('destination_name') or 'the destination'}.",
+                latitude, longitude, timestamp,
+            )
+
+        # --- Stopped: stays within ASSET_STOP_RADIUS_METERS for ASSET_STOP_SECONDS (GPS time) ---
+        anchor = state.get("stop_anchor")
+        anchor_dt = parse_utc_dt(anchor.get("time")) if anchor else None
+        left_anchor = anchor is None or anchor_dt is None or calculate_haversine_distance_meters(
+            anchor["lat"], anchor["lon"], latitude, longitude
+        ) > ASSET_STOP_RADIUS_METERS
+        if left_anchor:
+            if state["stop_alerted"]:
+                state["stop_alerted"] = False
+                stopped_for = (pt_dt - anchor_dt).total_seconds() if anchor_dt else 0.0
+                try:
+                    alert_service.resolve_active_alerts_by_type(
+                        device_id=device_id,
+                        alert_types=["ASSET_STOPPED"],
+                        resolved_by="SYSTEM_MOVEMENT_RESUMED",
+                        notes="Asset resumed moving",
+                    )
+                except Exception as exc:
+                    app_logger.warning(f"[ASSET STATUS] Could not resolve stop alert for {device_id}: {exc}")
+                self._emit_asset_event(
+                    journey_id, device_id, "ASSET_IN_TRANSIT",
+                    f"Asset is moving again after stopping for {int(stopped_for)} s.",
+                    latitude, longitude, timestamp,
+                    details={"stopped_seconds": int(stopped_for)},
+                )
+            state["stop_anchor"] = {"lat": latitude, "lon": longitude, "time": timestamp}
+        elif not state["stop_alerted"] and (pt_dt - anchor_dt).total_seconds() >= ASSET_STOP_SECONDS:
+            state["stop_alerted"] = True
+            stopped_for = int((pt_dt - anchor_dt).total_seconds())
+            self._emit_asset_event(
+                journey_id, device_id, "ASSET_STOPPED",
+                f"Asset has been stopped for {stopped_for} seconds.",
+                anchor["lat"], anchor["lon"], timestamp,
+                severity="HIGH", alarm=True,
+                details={"stopped_seconds": stopped_for, "stopped_since": anchor.get("time")},
+            )
+
+    def _watch_destination(self, journey: Dict[str, Any], destination: Tuple[float, float], since: str) -> None:
+        since_dt = parse_utc_dt(since) or datetime.now(timezone.utc)
+        self._destination_watch[str(journey.get("device_id") or "").strip()] = {
+            "journey_id": journey["journey_id"],
+            "lat": destination[0],
+            "lon": destination[1],
+            "name": journey.get("destination_name") or "destination",
+            "outside_count": 0,
+            "last_time": since,
+            "expires_at": since_dt.timestamp() + POST_ARRIVAL_WATCH_SECONDS,
+        }
+
+    def _check_left_destination(
+        self, device_id: str, latitude: float, longitude: float, timestamp: str, pt_dt: datetime
+    ) -> None:
+        """After arrival: two consecutive fixes outside the destination radius -> Asset Left Destination."""
+        watch = self._destination_watch.get(device_id)
+        if not watch:
+            return
+        if pt_dt.timestamp() > watch["expires_at"]:
+            self._destination_watch.pop(device_id, None)
+            return
+        last_dt = parse_utc_dt(watch.get("last_time"))
+        if last_dt and pt_dt <= last_dt:
+            return
+        watch["last_time"] = timestamp
+        dist = calculate_haversine_distance_meters(latitude, longitude, watch["lat"], watch["lon"])
+        if dist <= DEFAULT_DESTINATION_RADIUS_METERS:
+            watch["outside_count"] = 0
+            return
+        watch["outside_count"] += 1
+        if watch["outside_count"] >= DEFAULT_CONFIRMATION_READINGS:
+            self._destination_watch.pop(device_id, None)
+            self._emit_asset_event(
+                watch["journey_id"], device_id, "ASSET_LEFT_DESTINATION",
+                f"Asset left the destination ({watch['name']}); now {dist:.0f} m away.",
+                latitude, longitude, timestamp, severity="MEDIUM",
+                details={"distance_from_destination_meters": round(dist, 1)},
+            )
+
+    def on_journey_completed(self, journey: Dict[str, Any]) -> None:
+        """Manual completion: keep watching the destination if the asset had reached it."""
+        journey_id = str(journey.get("journey_id") or "").strip()
+        with _monitor_lock:
+            state = self._states.get(journey_id)
+            if not state or not state.get("asset_reached_destination"):
+                return
+            selected_route = get_selected_route_for_journey(journey_id)
+            route_coords = (selected_route or {}).get("geometry", {}).get("coordinates", []) if selected_route else []
+            _, destination = self._journey_endpoints(journey, route_coords)
+            if destination:
+                self._watch_destination(journey, destination, state.get("last_gps_time") or current_iso_timestamp())
 
     def ingest_synced_point(
         self,
@@ -150,10 +489,16 @@ class RouteMonitor:
         selected_route = get_selected_route_for_journey(journey_id)
         route_coords = (selected_route or {}).get("geometry", {}).get("coordinates", []) if selected_route else []
         corridor = float(journey.get("route_corridor_meters") or DEFAULT_CORRIDOR_METERS)
-        distance = (
-            calculate_perpendicular_distance_to_route(latitude, longitude, route_coords)
-            if route_coords else 0.0
-        )
+        distance = 0.0
+        if route_coords:
+            with _monitor_lock:
+                sync_state = self._get_or_create_state(journey_id)
+                distance = self._progress_distance(
+                    sync_state, latitude, longitude, route_coords, corridor,
+                    sync_state.get("progress_lat"), sync_state.get("progress_lon"),
+                )
+                sync_state["progress_lat"] = latitude
+                sync_state["progress_lon"] = longitude
         record_journey_gps_point({
             "journey_id": journey_id,
             "device_id": device_id,
@@ -238,7 +583,7 @@ class RouteMonitor:
             "longitude": longitude,
             "event_time": timestamp,
             "details": {
-                "message": "Device deviated from the approved route",
+                "message": "Asset deviated from the assigned path",
                 "distance_from_route_meters": dist_from_route,
                 "corridor_meters": corridor_threshold,
                 "selected_route_id": selected_route.get("id"),
@@ -248,16 +593,17 @@ class RouteMonitor:
         alert_service.trigger_alert(
             device_id=device_id,
             alert_type="ROUTE_DEVIATION_ALERT",
-            title="Route Deviation Alert",
+            title="Asset Deviated from Assigned Path",
             severity="high",
-            message=f"Device {device_id} deviated from approved route '{selected_route.get('route_name')}'. Distance: {dist_from_route:.1f}m (Corridor: {corridor_threshold:.0f}m).",
+            message=f"Asset deviated from the assigned path '{selected_route.get('route_name') or 'approved route'}': {dist_from_route:.0f} m off route (corridor {corridor_threshold:.0f} m).",
             latitude=latitude,
             longitude=longitude,
             gps_valid=True,
             gps_timestamp=timestamp,
             source="ROUTE_MONITOR",
             raw_event_code="ROUTE_DEVIATION_ALERT",
-            requires_alarm=True
+            requires_alarm=True,
+            journey_id=journey_id,
         )
         ws_manager.broadcast({
             "type": "ROUTE_DEVIATION_ALERT",
@@ -265,8 +611,8 @@ class RouteMonitor:
             "journey_id": journey_id,
             "device_id": device_id,
             "severity": "HIGH",
-            "title": "Route Deviation Alert",
-            "message": "Device deviated from the approved route",
+            "title": "Asset Deviated from Assigned Path",
+            "message": "Asset deviated from the assigned path",
             "distance_from_route_meters": dist_from_route,
             "corridor_meters": corridor_threshold,
             "latitude": latitude,
@@ -355,6 +701,12 @@ class RouteMonitor:
         device_id = str(device_id).strip()
 
         with _monitor_lock:
+            # 0. Asset that recently arrived: report when it leaves the destination
+            if device_id in self._destination_watch:
+                watch_dt = parse_utc_dt(timestamp)
+                if watch_dt is not None:
+                    self._check_left_destination(device_id, latitude, longitude, timestamp, watch_dt)
+
             # 1. Fetch active or scheduled journey for this device
             journey = get_active_journey_for_device(device_id)
             if not journey:
@@ -384,6 +736,8 @@ class RouteMonitor:
                 )
                 return None
 
+            prev_lat = state.get("last_lat")
+            prev_lon = state.get("last_lon")
             state["last_gps_time"] = timestamp
             state["last_lat"] = latitude
             state["last_lon"] = longitude
@@ -397,9 +751,21 @@ class RouteMonitor:
             corridor_threshold = float(journey.get("route_corridor_meters") or DEFAULT_CORRIDOR_METERS)
             dist_from_route = 0.0
             if route_coords:
-                dist_from_route = calculate_perpendicular_distance_to_route(latitude, longitude, route_coords)
+                # Progress-aware: distance to the stretch of route the device should be on next,
+                # so shortcuts past nearby parts of the approved route are detected as deviations.
+                dist_from_route = self._progress_distance(
+                    state, latitude, longitude, route_coords, corridor_threshold, prev_lat, prev_lon,
+                )
 
             on_route = (dist_from_route <= corridor_threshold) if route_coords else True
+            origin_point, _destination_point = self._journey_endpoints(journey, route_coords)
+
+            # Asset at origin / left origin / in transit / stopped
+            if status in ("SCHEDULED", "ACTIVE"):
+                self._track_asset_status(
+                    state, journey, device_id, latitude, longitude, timestamp, pt_dt,
+                    prev_lat, prev_lon, speed_kmh, origin_point,
+                )
 
             # Record point in journey_gps_points
             record_journey_gps_point({
@@ -604,6 +970,15 @@ class RouteMonitor:
                     )
                     if dist_to_destination <= DEFAULT_DESTINATION_RADIUS_METERS:
                         state["arrival_candidates"] += 1
+                        if not state["asset_reached_destination"]:
+                            state["asset_reached_destination"] = True
+                            state["stop_anchor"] = None
+                            self._emit_asset_event(
+                                journey_id, device_id, "ASSET_REACHED_DESTINATION",
+                                f"Asset reached the destination ({journey.get('destination_name') or 'Destination'}).",
+                                latitude, longitude, timestamp,
+                                details={"distance_to_destination_meters": round(dist_to_destination, 1)},
+                            )
                         if state["arrival_candidates"] >= DEFAULT_CONFIRMATION_READINGS:
                             # Confirmed arrival at destination
                             update_journey_record(journey_id, {
@@ -624,6 +999,12 @@ class RouteMonitor:
                                 }
                             }
                             record_journey_event(event_payload)
+                            self._emit_asset_event(
+                                journey_id, device_id, "ASSET_AT_DESTINATION",
+                                f"Asset is at the destination ({journey.get('destination_name') or 'Destination'}); journey completed.",
+                                latitude, longitude, timestamp,
+                            )
+                            self._watch_destination(journey, (float(end_lat), float(end_lon)), timestamp)
                             ws_manager.broadcast({
                                 "type": "DESTINATION_ARRIVAL",
                                 "event_type": "DESTINATION_ARRIVAL",
@@ -631,7 +1012,7 @@ class RouteMonitor:
                                 "journey_id": journey_id,
                                 "device_id": device_id,
                                 "severity": "INFO",
-                                "title": "Destination Arrival",
+                                "title": "Asset at Destination",
                                 "message": f"Custody transport arrived at destination: {journey.get('destination_name') or 'Destination'}",
                                 "timestamp": timestamp,
                                 "status": "COMPLETED"

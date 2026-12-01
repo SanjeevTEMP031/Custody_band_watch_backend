@@ -46,6 +46,14 @@ ALERT_SEVERITIES: Dict[str, str] = {
     "BRACELET_CONNECTED": "INFO",
     "WATCH_LOCKED": "INFO",
     "GEOFENCE_ENTRY": "INFO",
+    # Journey asset status events
+    "ASSET_AT_ORIGIN": "INFO",
+    "ASSET_LEFT_ORIGIN": "INFO",
+    "ASSET_IN_TRANSIT": "INFO",
+    "ASSET_REACHED_DESTINATION": "INFO",
+    "ASSET_AT_DESTINATION": "INFO",
+    "ASSET_LEFT_DESTINATION": "MEDIUM",
+    "ASSET_STOPPED": "HIGH",
 }
 
 ALERT_TITLES: Dict[str, str] = {
@@ -63,7 +71,7 @@ ALERT_TITLES: Dict[str, str] = {
     "REPEATED_DISCONNECTION": "Repeated Disconnections Detected",
     "GPS_UNAVAILABLE": "GPS Fix Unavailable",
     "VEHICLE_SEPARATION_ALERT": "Vehicle Separation Breach",
-    "ROUTE_DEVIATION_ALERT": "Approved Route Deviation",
+    "ROUTE_DEVIATION_ALERT": "Asset Deviated from Assigned Path",
     "GEOFENCE_BREACH": "Geofence Boundary Breach",
     "EXCLUSION_ZONE_BREACH": "Exclusion Zone Breach",
     "GEOFENCE_ENTRY": "Geofence Zone Entry",
@@ -73,6 +81,13 @@ ALERT_TITLES: Dict[str, str] = {
     "FALL_ALERT": "Fall Event Detected",
     "BRACELET_CONNECTED": "Bracelet Connected",
     "WATCH_LOCKED": "Watch Secured & Locked",
+    "ASSET_AT_ORIGIN": "Asset at Origin",
+    "ASSET_LEFT_ORIGIN": "Asset Left Origin",
+    "ASSET_IN_TRANSIT": "Asset in Transit",
+    "ASSET_REACHED_DESTINATION": "Asset Reached Destination",
+    "ASSET_AT_DESTINATION": "Asset at Destination",
+    "ASSET_LEFT_DESTINATION": "Asset Left Destination",
+    "ASSET_STOPPED": "Asset Stopped for 120 Seconds",
 }
 
 # Legacy code mapping for backwards compatibility

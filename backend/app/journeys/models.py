@@ -310,6 +310,44 @@ def get_route_journey_for_timestamp(
     return None
 
 
+def get_recently_closed_route_journey(
+    device_id: str, timestamp: Any, grace_seconds: float, db_path: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
+    """
+    Returns the COMPLETED approved-route journey that ended shortly before `timestamp`
+    (end_time < timestamp <= end_time + grace_seconds), if any. Used so GPS fixes that keep
+    arriving right after an operator completes a journey stay part of that trip instead of
+    being regrouped into a separate automatic journey.
+    """
+    from ..utils.datetime_utils import parse_to_utc_datetime
+
+    point_dt = parse_to_utc_datetime(timestamp)
+    if point_dt is None:
+        return None
+    conn = get_db_connection(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM journeys
+            WHERE device_id = ? AND selected_route_id IS NOT NULL AND TRIM(selected_route_id) <> ''
+              AND UPPER(status) = 'COMPLETED' AND end_time IS NOT NULL
+            ORDER BY created_at DESC
+            """,
+            (str(device_id).strip(),),
+        ).fetchall()
+    finally:
+        conn.close()
+    for row in rows:
+        journey = dict(row)
+        end_dt = parse_to_utc_datetime(journey.get("end_time"))
+        if end_dt is None:
+            continue
+        gap = (point_dt - end_dt).total_seconds()
+        if 0 < gap <= grace_seconds:
+            return journey
+    return None
+
+
 def update_journey_record(journey_id: str, updates: Dict[str, Any], db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Updates fields on a journey."""
     with _db_lock:

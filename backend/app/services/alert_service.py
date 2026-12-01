@@ -133,7 +133,8 @@ class AlertService:
                     notes TEXT,
                     requires_alarm INTEGER NOT NULL DEFAULT 0,
                     geofence_alert_id TEXT,
-                    timestamp TEXT
+                    timestamp TEXT,
+                    journey_id TEXT
                 )
             """)
 
@@ -170,7 +171,8 @@ class AlertService:
                 "raw_event_code": "TEXT",
                 "notes": "TEXT",
                 "requires_alarm": "INTEGER DEFAULT 0",
-                "geofence_alert_id": "TEXT"
+                "geofence_alert_id": "TEXT",
+                "journey_id": "TEXT"
             }
             for col, col_def in new_columns.items():
                 if col not in existing_cols:
@@ -325,11 +327,18 @@ class AlertService:
         raw_event_code: Optional[str] = None,
         sensor_states: Optional[Dict[str, Any]] = None,
         requires_alarm: Optional[bool] = None,
-        geofence_alert_id: Optional[str] = None
+        geofence_alert_id: Optional[str] = None,
+        journey_id: Optional[str] = None,
+        dedupe: bool = True,
+        initial_status: str = "ACTIVE",
     ) -> Dict[str, Any]:
         """
         Authoritatively creates or deduplicates an active alert.
         Prevents duplicate records while an alert of this type is already ACTIVE or ACKNOWLEDGED.
+
+        Informational journey events (asset at origin, in transit, ...) pass dedupe=False and
+        initial_status="RESOLVED": every occurrence is logged and broadcast, but none of them
+        stays open as an active alert.
         """
         canonical_type = LEGACY_ALERT_TYPE_MAP.get(alert_type.upper(), alert_type.upper())
         sev = severity.upper() if severity else ALERT_SEVERITIES.get(canonical_type, "HIGH")
@@ -358,7 +367,7 @@ class AlertService:
             """, (device_id, canonical_type)).fetchone()
             conn.close()
 
-        if existing:
+        if existing and dedupe:
             # Active alert already exists; update sensor state on device and return existing
             existing_dict = self._format_alert_row(existing)
             self._update_device_alert_state(device_id, sensor_states=sensor_states)
@@ -377,12 +386,14 @@ class AlertService:
         # 3. Build unique alert record
         alert_unique_id = f"alt_{device_id}_{canonical_type.lower()}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
 
+        status_value = (initial_status or "ACTIVE").upper()
+        auto_resolved = status_value == "RESOLVED"
         alert_record: Dict[str, Any] = {
             "alert_id": alert_unique_id,
             "device_id": device_id,
             "alert_type": canonical_type,
             "severity": sev,
-            "status": "ACTIVE",
+            "status": status_value,
             "title": alert_title,
             "message": msg,
             "source": source,
@@ -390,8 +401,8 @@ class AlertService:
             "received_at": now_iso,
             "acknowledged_at": None,
             "acknowledged_by": None,
-            "resolved_at": None,
-            "resolved_by": None,
+            "resolved_at": now_iso if auto_resolved else None,
+            "resolved_by": "SYSTEM_EVENT_LOG" if auto_resolved else None,
             "latitude": loc_snap["latitude"],
             "longitude": loc_snap["longitude"],
             "location_source": loc_snap["location_source"],
@@ -403,7 +414,8 @@ class AlertService:
             "notes": None,
             "requires_alarm": 1 if alarm_flag else 0,
             "geofence_alert_id": geofence_alert_id,
-            "timestamp": event_time_iso
+            "timestamp": event_time_iso,
+            "journey_id": journey_id,
         }
 
         # 4. Save to SQLite
@@ -416,8 +428,8 @@ class AlertService:
                     event_time, received_at, acknowledged_at, acknowledged_by, resolved_at, resolved_by,
                     latitude, longitude, location_source, location_timestamp, location_age_seconds,
                     location_accuracy_m, location_is_stale, raw_event_code, notes, requires_alarm,
-                    geofence_alert_id, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    geofence_alert_id, timestamp, journey_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 alert_record["alert_id"],
                 alert_record["device_id"],
@@ -444,7 +456,8 @@ class AlertService:
                 alert_record["notes"],
                 alert_record["requires_alarm"],
                 alert_record["geofence_alert_id"],
-                alert_record["timestamp"]
+                alert_record["timestamp"],
+                alert_record["journey_id"],
             ))
             inserted_id = cur.lastrowid
             conn.commit()
